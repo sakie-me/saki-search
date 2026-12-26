@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Saki Search Settings
+Name[fr]=Réglages de Saki Search
+GenericName=Search settings
+GenericName[fr]=Réglages de la recherche
+Comment=What the search shows, where it looks, its index
+Comment[fr]=Ce que la recherche montre, où elle cherche, son index
+Exec=/usr/bin/python3 /usr/share/saki-search/searchsettings/saki_search_settings.py
+Icon=system-search
+Terminal=false
+Categories=Settings;Utility;
+Keywords=search;saki;settings;options;index;privacy;
+Keywords[fr]=recherche;search;saki;réglages;reglages;options;index;confidentialité;
+StartupWMClass=saki-search-settings

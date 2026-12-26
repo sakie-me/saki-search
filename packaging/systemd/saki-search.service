@@ -1,0 +1,24 @@
+# Keep the search running, so that its window opens at once (Meta key).
+[Unit]
+Description=Saki Search: search window
+PartOf=graphical-session.target
+After=graphical-session.target
+# Keep retrying if the desktop is not ready yet.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/share/saki-search/search/saki_search.py
+Restart=on-failure
+RestartSec=2
+# The system could not cut it off from the network: no restart.
+RestartPreventExitStatus=77
+# Apps opened from the search survive a restart of this service.
+KillMode=process
+# Own namespace, local sockets only; IPAddressDeny is ignored in a user service.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+# No name lookups: hide the resolver sockets and the system bus, which send DNS queries.
+InaccessiblePaths=-/run/systemd/resolve -/run/dbus/system_bus_socket -/run/avahi-daemon -/run/nscd
+
+[Install]
+WantedBy=graphical-session.target

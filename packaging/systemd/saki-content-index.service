@@ -1,0 +1,31 @@
+# Index the text inside files with Recoll, apart from Recoll's own index (~/.recoll).
+[Unit]
+Description=Saki Search: content index (Recoll, no network)
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=0
+# Recoll is optional: without it, only file contents are not searched.
+ConditionPathExists=/usr/bin/recollindex
+
+[Service]
+Type=exec
+# Refuse to start if the network is reachable; become recollindex after 60 s.
+ExecStart=/usr/bin/python3 %h/.local/share/saki-search/search/content_index.py 60
+Restart=on-failure
+RestartSec=60
+# recollindex can take long to stop while waiting.
+TimeoutStopSec=10
+# Fedora ends a late service with this signal: the default one is reported as a crash.
+WatchdogSignal=SIGKILL
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=200%
+# Readable by this account only.
+UMask=0077
+# Same network isolation as in saki-search.service.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=-/run/systemd/resolve -/run/dbus/system_bus_socket -/run/avahi-daemon -/run/nscd
+
+[Install]
+WantedBy=graphical-session.target
