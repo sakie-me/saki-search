@@ -115,7 +115,7 @@ The Meta key goes back to what it did before, and the index is erased. Your sett
 
 Plasma already has a search, and it does many things well. I wanted one that puts the right thing first, reads inside my files, and that I never have to wonder about when it comes to the Internet.
 
-It has two siblings on Android, made in the same spirit: Saki Home and Saki Phone. They are on their way.
+It has two siblings on Android, made in the same spirit: [Saki Home](https://github.com/sakie-me/saki-home) and [Saki Phone](https://github.com/sakie-me/saki-phone).
 
 ## License and credits
 
