@@ -122,21 +122,35 @@ Window {
 
         ListModel { id: merged }
         Timer { id: merge; interval: 40; onTriggered: box.refresh() }
-        Connections { target: input; function onTextChanged() { box.pending = null; box.stayAt = -1; merge.restart() } }
+        // Apps and windows do not wait for a slow disk.
+        Timer { id: early; interval: 80; onTriggered: if (win.visible && box.knownNow(input.text.trim())) { box.slow = {}; box.rebuild() } }
+        Connections { target: input; function onTextChanged() { box.pending = null; box.stayAt = -1; early.stop(); merge.restart() } }
         Connections {
             target: apps
             function onFound(query, rows) {
                 if (!win.visible || win.clipMode || query !== input.text.trim()) return
+                early.stop()
                 box.slow = rows
                 box.rebuild()
+            }
+            function onReloaded() {
+                if (win.visible && !win.clipMode && box.ready) box.rebuild()
             }
         }
         // The list keeps the previous rows until the new ones are there.
         function refresh() {
             const q = input.text.trim()
-            if (q && !win.clipMode && !box.isMath(q, apps.answers(q))) { apps.look(q); return }
+            if (q && !win.clipMode && !box.isMath(q, apps.answers(q))) {
+                apps.look(q)
+                if (!box.ready) early.restart()
+                return
+            }
             box.slow = {}
             box.rebuild()
+        }
+        // Tell whether an app or a window matches as typed: the first row will not change.
+        function knownNow(q) {
+            return (apps.enabled("apps") && apps.search(q).some(a => !a.fixed && !a.inner)) || apps.windows_matching(q).length > 0
         }
         // Run the selected row, once the list matches the text.
         function enter(reveal) {

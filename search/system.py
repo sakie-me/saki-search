@@ -63,15 +63,34 @@ def _norm(text):
     return "".join(c for c in text if not unicodedata.combining(c)).lower()
 
 
-def _app_from(desktop_file, resource_class, resource_name):
-    key = desktop_file or resource_class or ""
+def _installed_app(key):
+    """Return the name and icon of an installed app, None if there is no such app."""
     try:
         app = Gio.DesktopAppInfo.new(key + ".desktop") if key else None
     except TypeError:   # No such desktop file (a bare class name).
         app = None
-    if app:
-        icon = app.get_icon()
-        return app.get_name(), icon.to_string() if icon else key
+    if not app:
+        return None
+    icon = app.get_icon()
+    return app.get_name(), icon.to_string() if icon else key
+
+
+# Apps of the open windows, kept: a busy disk must not delay the window.
+_window_apps = {}
+
+
+def reload_window_apps():
+    """Read again the name and icon of the apps already seen."""
+    for key in list(_window_apps):
+        _window_apps[key] = _installed_app(key)
+
+
+def _app_from(desktop_file, resource_class, resource_name):
+    key = desktop_file or resource_class or ""
+    if key not in _window_apps:
+        _window_apps[key] = _installed_app(key)
+    if _window_apps[key]:
+        return _window_apps[key]
     name = resource_name or key or tr("Other")
     return name[:1].upper() + name[1:], key or "window"
 

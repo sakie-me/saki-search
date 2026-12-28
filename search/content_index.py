@@ -28,6 +28,9 @@ OCR_IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jp
 MEDIA_SUFFIXES = (".jpg .jpeg .png .gif .webp .bmp .tif .tiff .heic .avif .svg .ico .psd .xcf .kra "
                   ".mp3 .flac .wav .ogg .opus .m4a .aac .mp4 .mkv .webm .mov .avi .wmv "
                   ".zip .7z .rar .tar .gz .xz .zst .iso .exe .dll .so .bin .pak .unity3d .bundle")
+# Text files written by Unity, and bitmap fonts: numbers, over 80 % of an index with Unity projects.
+DATA_SUFFIXES = (".anim .mat .asset .meta .prefab .unity .controller .overridecontroller .mask .shader "
+                 ".lighting .physicmaterial .bdf")
 
 
 RESOLVER_SOCKETS = ["/run/systemd/resolve/io.systemd.Resolve", "/run/dbus/system_bus_socket",
@@ -178,13 +181,15 @@ def write_config(conf=None):
     ocr_folders = [f for f in conf.get("ocr_folders", []) if os.path.isdir(f)] \
         if src.get("content", True) and src.get("ocr_images", False) else []
     ocr_images = bool(ocr_folders)
-    base = _default_no_content()
+    # Recoll reads its main folders even when they are in skippedPaths.
+    roots = [r for r in conf["roots"] if not any(r == f or r.startswith(f + "/") for f in conf["forbidden"])]
+    base = _default_no_content() + " " + DATA_SUFFIXES
     media = MEDIA_SUFFIXES
     media_ocr = " ".join(x for x in MEDIA_SUFFIXES.split() if x not in OCR_IMAGE_TYPES)
     names = [".*"] + conf["ignored"] + sorted(files_index.PROGRAM_DIRS) + INTERNAL_NAMES + SECRET_NAMES
     lines = [
         "# Written by Saki search (content_index.py): edit search.json instead.",
-        "topdirs = " + _quote(conf["roots"]),
+        "topdirs = " + _quote(roots),
         "skippedPaths = " + _quote(skipped_paths + [str(CONFDIR)]),
         "skippedNames+ = " + _quote(names),
         "noContentSuffixes = " + base + " " + media,

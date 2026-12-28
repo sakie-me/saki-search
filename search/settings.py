@@ -37,6 +37,18 @@ def load():
     }
 
 
+def stamp():
+    """Return what load() depends on, without touching the disks to search."""
+    try:
+        written = PATH.stat().st_mtime_ns
+    except OSError:
+        written = 0
+    try:
+        return written, Path("/proc/self/mounts").read_text(errors="replace")
+    except OSError:
+        return written, ""
+
+
 def roots(value):
     """Return the folders to search; 'all' = home + every disk mounted by this account."""
     if isinstance(value, list):

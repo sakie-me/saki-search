@@ -19,6 +19,7 @@ import bubble
 import desktop
 import lang
 import saki_search
+import settings
 import settings_index
 import system
 
@@ -113,7 +114,7 @@ class Typing(unittest.TestCase):
             self.type(text)
             spin(70)
         spin(SLOW * 2000 + 200)
-        self.assertEqual(found, ["plan"])
+        self.assertEqual(found, ["plan", "plan"])   # The files, then every source.
         self.assertEqual(self.names()[0], "plan-0.txt")
 
     def test_enter_waits_for_the_rows_of_the_typed_text(self):
@@ -148,6 +149,52 @@ class Typing(unittest.TestCase):
         spin(100)
         self.assertEqual(self.bridge.searched, ())
         self.assertTrue(self.names()[0].endswith("84"), self.names())
+
+    def test_the_window_opens_and_closes_while_the_disk_is_busy(self):
+        with mock.patch.object(self.bridge.index, "reload", side_effect=lambda: time.sleep(SLOW)):
+            for _ in range(3):
+                self.window.close()
+                start = time.perf_counter()
+                self.window.toggle()
+                spin(60)
+                self.assertTrue(self.window.isVisible())
+                self.window.toggle()
+                self.assertFalse(self.window.isVisible())
+                self.assertLess(time.perf_counter() - start, SLOW * 0.7)
+            spin(SLOW * 1000 + 100)
+
+    def test_an_app_does_not_wait_for_the_files(self):
+        new = {"id": "sakitest.desktop", "name": "Sakitest", "generic": "", "icon": "x", "nameWords": ["sakitest"],
+               "genericWords": [], "tags": []}
+        self.bridge.index.apps.append(new)
+        self.addCleanup(self.bridge.index.apps.remove, new)
+        self.type("sakit")
+        spin(SLOW * 1000 * 0.7)
+        self.assertEqual(self.names(), ["Sakitest"])
+        spin(SLOW * 1000)
+        self.assertEqual(self.names()[:2], ["Sakitest", "sakit-0.txt"])
+
+    def test_a_new_app_shows_up_once_the_apps_are_read_again(self):
+        self.type("sakitest")
+        spin(SLOW * 1000 + 200)
+        self.assertNotIn("Sakitest", self.names())
+        new = {"id": "sakitest.desktop", "name": "Sakitest", "generic": "", "icon": "x", "nameWords": ["sakitest"],
+               "genericWords": [], "tags": []}
+        with mock.patch.object(self.bridge.index, "reload",
+                               side_effect=lambda: self.bridge.index.apps.append(new)):
+            self.bridge.reload()
+            spin(100)
+        self.bridge.index.apps.remove(new)
+        self.assertIn("Sakitest", self.names())
+
+    def test_the_settings_apply_before_the_window_shows(self):
+        conf = {**settings.load(), "forbidden": ["/private"]}
+        with mock.patch.object(settings, "load", return_value=conf), \
+                mock.patch.object(settings, "stamp", return_value="changed"), \
+                mock.patch.object(self.bridge.index, "reload", side_effect=lambda: time.sleep(SLOW)):
+            self.bridge.reload()
+            self.assertEqual(self.bridge.files.conf["forbidden"], ["/private"])
+            spin(SLOW * 1000 + 100)
 
     def test_a_failing_source_does_not_hide_the_others(self):
         self.bridge.files.conf["sources"]["tabs"] = True

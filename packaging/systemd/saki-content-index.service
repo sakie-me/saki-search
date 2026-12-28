@@ -20,6 +20,10 @@ WatchdogSignal=SIGKILL
 Nice=19
 IOSchedulingClass=idle
 CPUQuota=200%
+# Gives way to every app, and does not push their files out of memory.
+CPUWeight=20
+IOWeight=20
+MemoryHigh=2G
 # Readable by this account only.
 UMask=0077
 # Same network isolation as in saki-search.service.

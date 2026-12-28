@@ -9,12 +9,14 @@ import ctypes.util
 import fcntl
 import fnmatch
 import struct
+import termios
 import os
 import re
 import sqlite3
 import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote
@@ -32,10 +34,15 @@ BUILT_WITH = DB.with_suffix(".settings.json")
 IN_CREATE, IN_MOVED_TO, IN_DELETE, IN_MOVED_FROM = 0x100, 0x80, 0x200, 0x40
 IN_ISDIR, IN_Q_OVERFLOW, IN_ONLYDIR, IN_IGNORED = 0x40000000, 0x4000, 0x01000000, 0x8000
 WATCH_MASK = IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM | IN_ONLYDIR
-# Names cut in 3-letter pieces, to match inside a word; rebuilt after every change to `f` (about 3 s).
+# Names cut in 3-letter pieces, to match inside a word.
 TRIGRAM_SQL = ("CREATE VIRTUAL TABLE IF NOT EXISTS t USING fts5(c0, content='f_content', "
                "content_rowid='id', tokenize='trigram')")
 FULL_SCAN_EVERY = 6 * 3600   # the watcher keeps the index current in between
+LIVE_MAX = 5000              # rows kept in memory: every search reads them all, 5 ms per 1000
+LATE = 1 << 14               # bytes of unread changes, about 250 files
+GATHER = 5                   # seconds before changes are written, to write them together
+STAT_WAIT = 0.3              # seconds a search waits for the disks
+VOCABULARY_EVERY = 600       # seconds: reading it takes seconds
 
 KINDS = {
     "image": "jpg jpeg png webp gif bmp tif tiff heic avif svg psd xcf kra raw cr2 nef dng",
@@ -62,12 +69,22 @@ KIND_WORDS = mine({
 CONCEPTS = {w: kind for kind, words in KIND_WORDS.items() for w in words.split()}
 
 
+# Change it with indexed(): an index made with other words is rebuilt.
+WORDS_VERSION = 2
+
+
 def norm(text):
     text = unicodedata.normalize("NFKD", text)
     text = "".join(c for c in text if not unicodedata.combining(c))
     text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
     text = re.sub(r"([A-Za-z])(\d)|(\d)([A-Za-z])", lambda m: " ".join(g for g in m.groups() if g), text)
     return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def indexed(text):
+    """Return the words to index; a name with inner capitals ("GitHub") is also kept whole ("git hub github")."""
+    words = norm(text)
+    return " ".join([words] + sorted(set(norm(text.lower()).split()) - set(words.split())))
 
 
 def glued_singles(query):
@@ -94,10 +111,17 @@ def stem(word):
 class FileIndex:
     def __init__(self):
         self.lock = threading.Lock()
+        self.writing = threading.Lock()   # taken before self.lock: one writer, the search never waits for it
         self.building = False
+        self.scanning = False
+        self.storing = False
+        self.busy_until = 0.0
+        self.work_until = 0.0
         self.built_at = 0.0
         self.conf = settings.load()
         self.live = {}           # path -> row, seen by the watcher since the last scan
+        self.gone = set()        # folders deleted or moved away, still in the index
+        self.stats = ThreadPoolExecutor(16, "stat")
         self.metacache = meta.MetaCache()
         self.choices = None
         self.no_tier = False     # index built before the "mine / prog" split
@@ -123,11 +147,37 @@ class FileIndex:
         except sqlite3.Error:
             pass
 
+    def _give_way(self):
+        """Let a running search go first: wait half a second at most, then work for a tenth."""
+        start = time.monotonic()
+        if start < self.work_until or start >= self.busy_until:
+            return
+        while time.monotonic() < min(self.busy_until, start + 0.5):
+            time.sleep(0.02)
+        self.work_until = time.monotonic() + 0.1
+
+    @staticmethod
+    def warm():
+        """Ask the system to keep the index in memory: read piece by piece from a busy disk, a search takes seconds."""
+        try:
+            fd = os.open(DB, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            # Linux reads only the start of a longer part.
+            for start in range(0, os.fstat(fd).st_size, 1 << 17):
+                os.posix_fadvise(fd, start, 1 << 17, os.POSIX_FADV_WILLNEED)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
     def scan_at_start(self):
         threading.Thread(target=self._scan_at_start, daemon=True).start()
 
     def _scan_at_start(self):
         """Scan in the background, about 40 s; called by the service only."""
+        self.warm()
         self.refresh(max_age=0)
 
     def _watch_existing(self):
@@ -145,7 +195,7 @@ class FileIndex:
     @staticmethod
     def _scope(conf):
         return {"roots": conf["roots"], "forbidden": conf["forbidden"], "ignored": conf["ignored"],
-                "files": conf["sources"].get("files", True), "language": CODE}
+                "files": conf["sources"].get("files", True), "language": CODE, "words": WORDS_VERSION}
 
     def apply_settings(self, conf):
         """Filter the results at once, and rebuild the index if what may be indexed changed."""
@@ -158,7 +208,7 @@ class FileIndex:
         if built == new:
             self.refresh()
             return
-        same_rest = built and all(built.get(k) == new[k] for k in ("ignored", "files", "language"))
+        same_rest = built and all(built.get(k) == new[k] for k in ("ignored", "files", "language", "words"))
         if same_rest and not self.building:
             added = [f for f in new["forbidden"] if f not in built["forbidden"]]
             removed = [f for f in built["forbidden"] if f not in new["forbidden"]]
@@ -182,33 +232,32 @@ class FileIndex:
             parent = os.path.dirname(folder)
             walked.append(folder)
             if folder != root:
-                fresh.append((norm(os.path.basename(folder)),
-                              norm(parent.replace(root, os.path.basename(root), 1)), "folder",
+                fresh.append((indexed(os.path.basename(folder)),
+                              indexed(parent.replace(root, os.path.basename(root), 1)), "folder",
                               "", folder, parent.count("/") - root.count("/"), 1, tier_of(folder)))
             for name, dirs, kind, path, depth, isdir in self._walk(self.conf, [(root, folder)], walked):
                 fresh.append((name, dirs, kind, self._meta_words(path, kind, isdir, cached),
                               path, depth, isdir, tier_of(path)))
-        with self.lock:
+        with self.writing:
             db = sqlite3.connect(DB, timeout=30)
             try:
+                db.execute("PRAGMA journal_mode=WAL")
+                self._prepare(db)
                 for folder in added:
-                    db.execute("DELETE FROM f WHERE path = ? OR substr(path, 1, ?) = ?",
-                               (folder, len(folder) + 1, folder + "/"))
+                    self._remove_folder(db, folder)
                     for path in [p for p in list(self.path_wd) if p == folder or p.startswith(folder + "/")]:
                         self.libc.inotify_rm_watch(self.ifd, self.path_wd.pop(path))
-                    self.live = {p: r for p, r in self.live.items()
-                                 if not (p == folder or p.startswith(folder + "/"))}
+                    with self.lock:
+                        self.live = {p: r for p, r in self.live.items()
+                                     if not (p == folder or p.startswith(folder + "/"))}
                     if folder not in unplugged:   # A disk back later keeps its photo tags.
                         self.metacache.forget(folder)
                 for folder in [f for f in removed if f in walked]:
                     # A disk plugged back may still have old rows.
-                    db.execute("DELETE FROM f WHERE path = ? OR substr(path, 1, ?) = ?",
-                               (folder, len(folder) + 1, folder + "/"))
-                db.executemany("INSERT INTO f VALUES (?,?,?,?,?,?,?,?)", fresh)
+                    self._remove_folder(db, folder)
+                self._insert(db, fresh)
                 for w in walked:
                     self._add_watch(w)
-                db.execute(TRIGRAM_SQL)
-                db.execute("INSERT INTO t(t) VALUES('rebuild')")
                 db.commit()
                 BUILT_WITH.write_text(json.dumps(scope))
             finally:
@@ -261,7 +310,10 @@ class FileIndex:
             self.building = False
             return
         try:
+            self.scanning = True
             started = time.time()
+            with self.lock:
+                self.gone.clear()
             self.conf = conf = settings.load()
             walked = []
             tmp = DB.with_suffix(".new")
@@ -283,24 +335,27 @@ class FileIndex:
                         rows.clear()
                 db.executemany("INSERT INTO f VALUES (?,?,?,?,?,?,?,?)", rows)
             db.execute("INSERT INTO f(f) VALUES('optimize')")
-            db.execute(TRIGRAM_SQL)
+            self._prepare(db)
             db.execute("INSERT INTO t(t) VALUES('rebuild')")
             db.commit()
             db.close()
-            with self.lock:
+            with self.writing, self.lock:
                 # Companion files of the old index must not be read against the new one.
                 for extra in ("-wal", "-shm"):
                     Path(str(DB) + extra).unlink(missing_ok=True)
                 os.replace(tmp, DB)
                 BUILT_WITH.write_text(json.dumps(self._scope(conf)))
                 self.live = {p: r for p, r in self.live.items() if r[-1] >= started}
+                self.scanning = False
             self.built_at = time.time()
+            self._voc_read = float("-inf")
+            self.warm()
             self.no_tier = False
             for folder in conf["roots"] + walked:
                 self._add_watch(folder)
             self._read_metadata()
         finally:
-            self.building = False
+            self.building = self.scanning = False
             lock.close()
 
     def _ignored(self, name):
@@ -335,6 +390,7 @@ class FileIndex:
             stack = [start]
             while stack:
                 folder = stack.pop()
+                self._give_way()
                 try:
                     st = os.stat(folder)
                     key = (st.st_dev, st.st_ino)
@@ -348,10 +404,11 @@ class FileIndex:
                         walked.append(folder)
                 except OSError:
                     continue
-                dirs_words = norm(folder.replace(root, os.path.basename(root), 1))
+                dirs_words = indexed(folder.replace(root, os.path.basename(root), 1))
                 depth = folder.count("/") - base_depth
+                unity = any(e.name == "ProjectSettings" for e in entries)
                 for e in entries:
-                    if ignored(e.name):
+                    if ignored(e.name) or unity and e.name in UNITY_CACHES:
                         continue
                     try:
                         e.name.encode()
@@ -369,7 +426,7 @@ class FileIndex:
                     else:
                         ext = e.name.rsplit(".", 1)[-1].lower() if "." in e.name else ""
                         kind = EXT_KIND.get(ext, "")
-                    yield (norm(e.name), dirs_words, kind, e.path, depth, 1 if is_dir else 0)
+                    yield (indexed(e.name), dirs_words, kind, e.path, depth, 1 if is_dir else 0)
 
     @staticmethod
     def _meta_words(path, kind, isdir, cached):
@@ -404,6 +461,7 @@ class FileIndex:
                     todo.append((rowid, path, kind, mtime))
             batch, updates = [], []
             for rowid, path, kind, mtime in todo:
+                self._give_way()
                 words = meta.extract(path, kind, mtime)
                 batch.append((path, mtime, words))
                 updates.append((norm(words), rowid))
@@ -440,6 +498,7 @@ class FileIndex:
                 wd, mask, _cookie, size = struct.unpack_from("iIII", data, pos)
                 name = os.fsdecode(data[pos + header:pos + header + size].rstrip(b"\0"))
                 pos += header + size
+                self._give_way()
                 if mask & IN_Q_OVERFLOW:
                     self.refresh(max_age=0)
                     continue
@@ -455,24 +514,112 @@ class FileIndex:
                     self._on_event(path, name, mask)
                 except Exception:
                     pass   # A vanished file must never stop the watcher.
+            if (self.gone or len(self.live) > LIVE_MAX) and not (self.storing or self.scanning or self.no_tier):
+                self.storing = True
+                threading.Thread(target=self._store_live, daemon=True).start()
+
+    def _late(self):
+        """Tell whether many changes are waiting to be read."""
+        size = ctypes.c_int()
+        fcntl.ioctl(self.ifd, termios.FIONREAD, size)
+        return size.value > LATE
+
+    def _store_live(self):
+        """Remove the folders that are gone from the index, and move the rows kept in memory into it."""
+        try:
+            time.sleep(GATHER)
+            while (self.gone or len(self.live) > LIVE_MAX) and not self.scanning:
+                with self.writing:
+                    with self.lock:
+                        rows, gone = dict(self.live) if len(self.live) > LIVE_MAX else {}, set(self.gone)
+                    if self.scanning:   # The new index would not hold them.
+                        return
+                    self._write_rows(rows, gone)
+                    with self.lock:
+                        self.live = {p: r for p, r in self.live.items() if rows.get(p) is not r}
+                        self.gone -= gone
+        except sqlite3.Error as error:
+            print("files index: changes kept in memory:", error, flush=True)
+        finally:
+            self.storing = False
+
+    @staticmethod
+    def _prepare(db):
+        """Create the tables beside f: the parts of names, and the paths in order."""
+        db.execute(TRIGRAM_SQL)
+        # f_content = the plain table behind f; c0 = name, c4 = path.
+        db.execute("CREATE INDEX IF NOT EXISTS f_path ON f_content(c4)")
+
+    @staticmethod
+    def _insert(db, rows):
+        """Add rows, in the order of the columns of f, to the index."""
+        last = db.execute("SELECT coalesce(max(id), 0) FROM f_content").fetchone()[0]
+        rows = [(i, *r) for i, r in enumerate(rows, last + 1)]
+        db.executemany("INSERT INTO f(rowid, name, dirs, kind, meta, path, depth, isdir, tier) "
+                       "VALUES (?,?,?,?,?,?,?,?,?)", rows)
+        db.executemany("INSERT INTO t(rowid, c0) VALUES (?,?)", [r[:2] for r in rows])
+
+    def _remove_folder(self, db, folder):
+        """Remove a folder and what it held from the index, a part at a time."""
+        while True:
+            self._give_way()
+            # "0" follows "/": the range holds every path under the folder.
+            rows = db.execute("SELECT id, c0 FROM f_content WHERE c4 = ? OR c4 > ? AND c4 < ? LIMIT 5000",
+                              (folder, folder + "/", folder + "0")).fetchall()
+            if not rows:
+                return
+            db.executemany("INSERT INTO t(t, rowid, c0) VALUES ('delete', ?, ?)", rows)
+            db.executemany("DELETE FROM f WHERE rowid = ?", [r[:1] for r in rows])
+            db.commit()
+
+    def _write_rows(self, rows, gone=()):
+        """Remove the folders that are gone, then add rows to the index, or update those it already holds."""
+        db = sqlite3.connect(DB, timeout=30)
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+            self._prepare(db)
+            for folder in gone:
+                self._remove_folder(db, folder)
+            known = {}
+            for path in rows:
+                hit = db.execute("SELECT id FROM f_content WHERE c4 = ?", (path,)).fetchone()
+                if hit:
+                    known[path] = hit[0]
+            db.executemany("UPDATE f SET meta = ? WHERE rowid = ?", [(rows[p][6], i) for p, i in known.items()])
+            self._insert(db, [(*r[:3], r[6], *r[3:6], tier_of(r[3])) for p, r in rows.items() if p not in known])
+            db.commit()
+        finally:
+            db.close()
 
     def _on_event(self, path, name, mask):
         if mask & (IN_DELETE | IN_MOVED_FROM):
             with self.lock:
-                for p in [p for p in self.live if p == path or p.startswith(path + "/")]:
-                    del self.live[p]
+                self.live.pop(path, None)
+                if mask & IN_ISDIR:
+                    for p in [p for p in self.live if p.startswith(path + "/")]:
+                        del self.live[p]
             if mask & IN_ISDIR:   # A new folder may take this name: it needs its own watch.
                 for p in [p for p in list(self.path_wd) if p == path or p.startswith(path + "/")]:
                     self.path_wd.pop(p, None)
+                if not self._ignored(name):
+                    with self.lock:
+                        self.gone.add(path)
             return   # Rows of the main index are checked at search time.
         if self._ignored(name) or self._forbidden(path):
+            return
+        try:
+            name.encode()
+        except UnicodeEncodeError:   # Not UTF-8: SQLite refuses the row.
             return
         root = self._root_of(path)
         parent = os.path.dirname(path)
         is_dir = bool(mask & IN_ISDIR)
+        if is_dir and name in UNITY_CACHES and os.path.isdir(parent + "/ProjectSettings"):
+            return
         rows = []
         if is_dir:
-            rows.append((norm(name), norm(parent.replace(root, os.path.basename(root), 1)), "folder",
+            rows.append((indexed(name), indexed(parent.replace(root, os.path.basename(root), 1)), "folder",
                          path, parent.count("/") - root.count("/"), 1))
             found = [path]
             rows += list(self._walk(self.conf, [(root, path)], found))
@@ -480,15 +627,23 @@ class FileIndex:
                 self._add_watch(folder)
         else:
             ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
-            rows.append((norm(name), norm(parent.replace(root, os.path.basename(root), 1)),
+            rows.append((indexed(name), indexed(parent.replace(root, os.path.basename(root), 1)),
                          EXT_KIND.get(ext, ""), path, parent.count("/") - root.count("/"), 0))
         now = time.time()
         # Tags are read before the lock: a large folder must not freeze the search.
-        ready = [(*r, norm(meta.extract(r[3], r[2], changed_at(r[3]) or now) if r[2] in ("image", "audio") and not r[5] else ""), now)
-                 for r in rows]
+        ready = [(*r, self._live_words(r, now), now) for r in rows]
         with self.lock:
             for r in ready:
                 self.live[r[3]] = r
+
+    def _live_words(self, row, now):
+        """Return the tags of a new file, only its format and date during a large copy: the next scan reads the rest."""
+        kind, path, isdir = row[2], row[3], row[5]
+        if isdir or kind not in ("image", "audio"):
+            return ""
+        self._give_way()
+        mtime = changed_at(path) or now
+        return norm(meta.extract(path, "" if self._late() else kind, mtime))
 
     def _query(self, hard, kinds, synonyms, tier="mine", cols="{name dirs meta}", limit=400, exact=frozenset()):
         """Return the rows holding every word of `hard`; tier = "mine" or "prog", filtered before the 400 cut."""
@@ -549,7 +704,18 @@ class FileIndex:
                 rows.append(r[:7])
             elif not hard and r[2] in kinds:
                 rows.append(r[:7])
-        return [r for r in rows if os.path.lexists(r[3]) and self._allowed(r[3])]
+        return self._existing([r for r in rows if self._allowed(r[3])])
+
+    def _existing(self, rows):
+        """Return the rows whose file is still there; one on a busy disk is kept without its answer."""
+        asked = {r[3]: self.stats.submit(changed_or_gone, r[3]) for r in rows if r[3] not in self._changed}
+        wait(asked.values(), timeout=max(0, self._stat_until - time.monotonic()))
+        for path, answer in asked.items():
+            if answer.done():
+                self._changed[path] = answer.result()
+            else:
+                answer.cancel()
+        return [r for r in rows if self._changed.get(r[3], 0) is not None]
 
     def _inner(self, hard, seen, tier="mine"):
         """Return the rows with every word inside a word of the name ("shot" in Screenshot), 3 letters or more."""
@@ -570,11 +736,10 @@ class FileIndex:
         rows += [r[:7] for r in live if all(w in r[0].replace(" ", "") for w in hard)]
         out, have = [], set(seen)
         for r in rows:
-            if (r[3] not in have and (self.no_tier or tier_of(r[3]) == tier)
-                    and os.path.lexists(r[3]) and self._allowed(r[3])):
+            if r[3] not in have and (self.no_tier or tier_of(r[3]) == tier) and self._allowed(r[3]):
                 have.add(r[3])
                 out.append(r)
-        return out
+        return self._existing(out)
 
     def _score(self, row, hard, kinds, synonyms):
         name, dirs, kind, path, depth, isdir = row[:6]
@@ -593,7 +758,9 @@ class FileIndex:
                 score += 15
             else:
                 score += 10
-        if hard and " ".join(hard) == " ".join(stem(n) for n in name_words):
+        name = os.path.basename(path)
+        if hard and score == 40 * len(hard) and " ".join(hard) in (
+                " ".join(stem(n) for n in norm(t).split()) for t in (name, name.lower())):
             score += 30
         if kind in kinds:
             score += 50
@@ -624,10 +791,7 @@ class FileIndex:
             if not isdir and ext in TECH_EXT:
                 score -= 40
             seen = opened.get(path, 0)
-            try:
-                changed = os.path.getmtime(path)
-            except OSError:
-                changed = 0
+            changed = self._changed.get(path) or 0
             in_name = not hard or any(n.startswith(w) for w in hard for n in name.split())
             weight = 1.0 if in_name else 0.3
             if now - seen < 90 * 86400:
@@ -638,24 +802,36 @@ class FileIndex:
         return out
 
     def _vocabulary(self):
-        """Load the words used to correct typos, again after each rebuild."""
+        """Load the words used to correct typos; once loaded, read them again in the background."""
+        voc = getattr(self, "_voc", None)
+        if voc is None:
+            return self._read_vocabulary()
+        try:
+            changed = self._voc_stamp != DB.stat().st_mtime
+        except OSError:
+            changed = False
+        if changed and time.monotonic() - self._voc_read > VOCABULARY_EVERY:
+            self._voc_read = time.monotonic()
+            threading.Thread(target=self._read_vocabulary, daemon=True).start()
+        return voc
+
+    def _read_vocabulary(self):
         try:
             stamp = DB.stat().st_mtime
         except OSError:
             return {}, []
-        if getattr(self, "_voc_stamp", None) != stamp:
-            db = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10)
-            try:
-                db.execute("CREATE VIRTUAL TABLE temp.v USING fts5vocab(main, f, row)")
-                rows = db.execute("SELECT term, doc FROM temp.v").fetchall()
-            finally:
-                db.close()
-            by_letter = {}
-            for term, doc in rows:
-                if len(term) >= 3 and not term.isdigit():
-                    by_letter.setdefault(term[0], []).append((term, doc))
-            self._voc = (by_letter, sorted(t for t, _ in rows))
-            self._voc_stamp = stamp
+        db = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10)
+        try:
+            db.execute("CREATE VIRTUAL TABLE temp.v USING fts5vocab(main, f, row)")
+            rows = db.execute("SELECT term, doc FROM temp.v").fetchall()
+        finally:
+            db.close()
+        by_letter = {}
+        for term, doc in rows:
+            if len(term) >= 3 and not term.isdigit():
+                by_letter.setdefault(term[0], []).append((term, doc))
+        self._voc_stamp, self._voc_read = stamp, time.monotonic()
+        self._voc = (by_letter, sorted(t for t, _ in rows))
         return self._voc
 
     def _corrected(self, words, typed):
@@ -676,6 +852,10 @@ class FileIndex:
     def search(self, query, limit=12, _as_names=False, prog_limit=4):
         """Search; limit, prog_limit = rows shown per section, "more" on a row = how many more can be shown."""
         self._counted = None
+        if not _as_names:
+            self._changed = {}   # path -> time of its last change, None if it is gone
+            self._stat_until = time.monotonic() + STAT_WAIT
+        self.busy_until = time.monotonic() + 0.5
         try:
             out = self._search(query, limit, _as_names)
             if _as_names:
@@ -686,6 +866,8 @@ class FileIndex:
         except sqlite3.DatabaseError:
             self._repair()
             return []
+        finally:
+            self.busy_until = time.monotonic() + 0.5
 
     def _repair(self):
         if self.building:
@@ -890,6 +1072,8 @@ PROGRAM_PREFIXES = tuple(str(Path.home()) + p for p in
 UNITY_EDITOR = re.compile(r"/\d+\.\d+\.\d+[abfp]\d+/Editor(/|$)")
 # Unity's own folders beside ProjectSettings; Assets/ is not one of them.
 UNITY_INTERNAL = {"Library", "Packages", "Temp", "Logs", "obj"}
+# Those Unity writes again by itself: tens of thousands of files per project, never listed.
+UNITY_CACHES = UNITY_INTERNAL - {"Packages"}
 _unity_project = {}
 
 
@@ -927,6 +1111,11 @@ def changed_at(path):
         return os.path.getmtime(path)
     except OSError:
         return 0
+
+
+def changed_or_gone(path):
+    """Return the last change of a file, 0 for a broken link, None if there is no file."""
+    return changed_at(path) or (0 if os.path.lexists(path) else None)
 
 
 _opened_cache = (0.0, {})

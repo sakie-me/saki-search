@@ -33,7 +33,8 @@ def image_words(path):
     with Image.open(path) as im:
         w, h = im.size
         words.append(TALL if h > w * 1.05 else WIDE if w > h * 1.05 else SQUARE)
-        exif = im.getexif()
+        # The PNG version of getexif() decodes the whole picture.
+        exif = Image.Image.getexif(im)
         tags = {ExifTags.TAGS.get(k, k): v for k, v in exif.items()}
         for key in ("Make", "Model", "Software", "Artist", "ImageDescription"):
             if isinstance(tags.get(key), str):

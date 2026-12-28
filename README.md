@@ -8,7 +8,7 @@ If it's there and it doesn't come up, that's a bug. [Tell me](#something-does-no
 
 Press Meta, type, press Enter. Saki Search finds your apps, open windows, files, the text inside your files, system settings, browser tabs and bookmarks. One window, one list, and two or three letters are usually enough. It runs on **KDE Plasma 6**.
 
-**This is a beta (0.2.0).** It works every day on a real PC and it was tested on five distributions, but it hasn't met many different computers yet.
+**This is a beta (0.2.1).** It works every day on a real PC and it was tested on five distributions, but it hasn't met many different computers yet.
 
 ## It can't reach the Internet
 

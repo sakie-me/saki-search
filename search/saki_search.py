@@ -109,6 +109,8 @@ class AppsBridge(QObject):
     themeChanged = pyqtSignal()
     found = pyqtSignal(str, "QVariantMap")   # text, {source: rows}
     _ready = pyqtSignal(str, "QVariantMap")
+    reloaded = pyqtSignal()
+    _read_again = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
@@ -126,6 +128,9 @@ class AppsBridge(QObject):
         # Emitted by the thread below, received by the window's.
         self._ready.connect(self.found, Qt.ConnectionType.QueuedConnection)
         threading.Thread(target=self._look_loop, daemon=True).start()
+        self._settings_stamp = None
+        self._reloading = threading.Lock()
+        self._read_again.connect(self._show_reloaded, Qt.ConnectionType.QueuedConnection)
 
     @pyqtProperty("QVariantMap", notify=themeChanged)
     def theme(self):
@@ -133,18 +138,38 @@ class AppsBridge(QObject):
 
     @pyqtSlot()
     def reload(self):
-        system.opening()
-        if self._theme != (saved := themes.saved()):
-            self._theme = saved
+        """Apply the settings at once, then read the rest in the background: a busy disk must not delay the window."""
+        if self._settings_stamp != (stamp := settings.stamp()):
+            self._settings_stamp = stamp
+            self.files.conf = settings.load()
+        if self._reloading.acquire(blocking=False):
+            threading.Thread(target=self._reload, daemon=True).start()
+
+    def _reload(self):
+        try:
+            self.files.warm()
+            system.opening()
+            self.index.reload()
+            system.reload_window_apps()
+            self.files.apply_settings(settings.load())
+            if not self.files.conf["sources"].get("history", False):
+                browsers.purge(keep_sources=False)
+            self._read_again.emit(themes.saved())
+        except Exception:
+            traceback.print_exc()
+        finally:
+            self._reloading.release()
+
+    @pyqtSlot(str)
+    def _show_reloaded(self, theme):
+        if self._theme != theme:
+            self._theme = theme
             self.themeChanged.emit()
-        self.index.reload()
-        self.files.apply_settings(settings.load())
-        if not self.files.conf["sources"].get("history", False):
-            browsers.purge(keep_sources=False)
+        self.reloaded.emit()
 
     @pyqtSlot(str)
     def look(self, query):
-        """Search the slow sources in the background, then emit `found`; a newer text replaces this one."""
+        """Search the slow sources in the background, and emit `found` for the files, then for all of them."""
         self._asked.put(query)
 
     def _look_loop(self):
@@ -161,6 +186,8 @@ class AppsBridge(QObject):
                 except Exception:   # One failing source must not hide the others.
                     traceback.print_exc()
                     rows[name] = []
+                if name == "places" and self._asked.empty():
+                    self._ready.emit(query, dict(rows))
             else:
                 self._ready.emit(query, rows)
 
@@ -362,6 +389,8 @@ def main():
             bubble.warn_cannot_start()
         return NO_BUBBLE
 
+    # The window's thread waits at most this long for the ones reading the disks.
+    sys.setswitchinterval(0.0005)
     engine = QQmlApplicationEngine()
     engine.addImageProvider("icon", Icons())
     bridge = AppsBridge()

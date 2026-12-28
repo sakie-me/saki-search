@@ -14,6 +14,8 @@ RestartSec=2
 RestartPreventExitStatus=77
 # Apps opened from the search survive a restart of this service.
 KillMode=process
+# Answers first when the processor is overloaded (100 = other apps).
+CPUWeight=500
 # Own namespace, local sockets only; IPAddressDeny is ignored in a user service.
 PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX

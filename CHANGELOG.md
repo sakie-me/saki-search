@@ -1,5 +1,23 @@
 # Changes
 
+## 0.2.1-beta (December 2026)
+
+**Privacy**
+- Fixed: when you excluded a whole disk, the text of its files was still read into the index on your PC. It was never shown in the results, and now it is not read at all.
+
+**Faster**
+- The window opens at once, even when a disk is busy.
+- Apps show up without waiting for the files.
+- The search stays quick while many files are being copied.
+- The search goes first when the processor is overloaded, and reading the text of your files gives way to everything else.
+- The index is lighter: the data files of Unity projects are still found by name, but their numbers are no longer read as text.
+
+**Found at last**
+- Names with a capital in the middle, such as GitHub, typed in one word.
+
+**Fixed**
+- A folder you move leaves its old place in the results.
+
 ## 0.2.0-beta (December 2026)
 
 **New**
